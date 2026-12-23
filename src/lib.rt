@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-dsu`: Pure-Rattle Disjoint-Set Union (`DSU`), Weighted Potential DSU & Rollback DSU.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `DisjointSet`: path-halving + union-by-size with $O(\alpha(N))$ amortized operations & component listing
+//! - `WeightedDsu`: potential-based union-find supporting exact difference constraints (`val[v] - val[u] = w`)
+//!   with contradiction detection
+//! - `RollbackDsu`: union-by-size with snapshot/rollback checkpoints for offline dynamic connectivity.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+/// Classic Union-Find (`DisjointSet`) with path halving & union-by-size.
+#[derive(Clone, Debug)]
+pub struct DisjointSet {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    components: usize,
+}
+
+impl DisjointSet {
+    pub fn new(n: usize) -> DisjointSet {
+        DisjointSet {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+            components: n,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.parent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parent.is_empty()
+    }
+
+    pub fn component_count(&self) -> usize {
+        self.components
+    }
+
+    pub fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let gp = self.parent[self.parent[x]];
+            self.parent[x] = gp;
+            x = gp;
+        }
+        x
+    }
+
+    pub fn union(&mut self, a: usize, b: usize) -> bool {
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.size[ra] < self.size[rb] {
+            core::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        self.size[ra] += self.size[rb];
+        self.components -= 1;
+        true
+    }
+
+    pub fn connected(&mut self, a: usize, b: usize) -> bool {
+        self.find(a) == self.find(b)
+    }
+
+    pub fn component_size(&mut self, x: usize) -> usize {
+        let r = self.find(x);
+        self.size[r]
+    }
+
+    pub fn groups(&mut self) -> Vec<Vec<usize>> {
+        let mut map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..self.parent.len() {
+            let r = self.find(i);
+            map.entry(r).or_default().push(i);
+        }
+        map.into_values().collect()
+    }
+}
+
+/// Weighted (Potential) Union-Find maintaining exact additive potentials `potential[v] - potential[u] = w`.
+#[derive(Clone, Debug)]
+pub struct WeightedDsu {
+    parent: Vec<usize>,
+    rank: Vec<usize>,
+    diff_weight: Vec<i64>, // weight(x) - weight(parent[x])
+}
+
+impl WeightedDsu {
+    pub fn new(n: usize) -> WeightedDsu {
+        WeightedDsu {
+            parent: (0..n).collect(),
+            rank: vec![0; n],
+            diff_weight: vec![0; n],
+        }
+    }
+
+    pub fn find(&mut self, x: usize) -> (usize, i64) {
+        if self.parent[x] == x {
+            return (x, 0);
+        }
+        let p = self.parent[x];
+        let (root, pw) = self.find(p);
+        self.parent[x] = root;
+        self.diff_weight[x] += pw;
+        (root, self.diff_weight[x])
+    }
+
+    /// Asserts `potential[b] - potential[a] == weight`. Returns `Err(())` if inconsistent!
+    pub fn relate(&mut self, a: usize, b: usize, weight: i64) -> Result<bool, ()> {
+        let (ra, wa) = self.find(a);
+        let (rb, wb) = self.find(b);
+        if ra == rb {
+            return if wb - wa == weight { Ok(false) } else { Err(()) };
+        }
+        // We need weight(rb) - weight(ra) = wa + weight - wb
+        let mut u = ra;
+        let mut v = rb;
+        let mut w = wa + weight - wb;
+        if self.rank[u] < self.rank[v] {
+            core::mem::swap(&mut u, &mut v);
+            w = -w;
+        }
+        self.parent[v] = u;
+        self.diff_weight[v] = w;
+        if self.rank[u] == self.rank[v] {
+            self.rank[u] += 1;
+        }
+        Ok(true)
+    }
+
+    /// Returns `Some(potential[b] - potential[a])` if `a` and `b` are in the same component.
+    pub fn diff(&mut self, a: usize, b: usize) -> Option<i64> {
+        let (ra, wa) = self.find(a);
+        let (rb, wb) = self.find(b);
+        if ra == rb {
+            Some(wb - wa)
+        } else {
+            None
+        }
+    }
+}
+
+/// Snapshot-capable Rollback DSU (union-by-size without path compression).
+#[derive(Clone, Debug)]
+pub struct RollbackDsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    history: Vec<(usize, usize)>, // (child_root, old_parent_root)
+    components: usize,
+}
+
+impl RollbackDsu {
+    pub fn new(n: usize) -> RollbackDsu {
+        RollbackDsu {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+            history: Vec::new(),
+            components: n,
+        }
+    }
+
+    pub fn find(&self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            x = self.parent[x];
+        }
+        x
+    }
+
+    pub fn snapshot(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn union(&mut self, a: usize, b: usize) -> bool {
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.size[ra] < self.size[rb] {
+            core::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        self.size[ra] += self.size[rb];
+        self.history.push((rb, ra));
+        self.components -= 1;
+        true
+    }
+
+    pub fn rollback(&mut self, snap: usize) {
+        while self.history.len() > snap {
+            let (child, par) = self.history.pop().unwrap();
+            self.parent[child] = child;
+            self.size[par] -= self.size[child];
+            self.components += 1;
+        }
+    }
+
+    pub fn component_count(&self) -> usize {
+        self.components
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsu_weighted_potential_and_rollback_checkpoints() {
+        let mut dsu = DisjointSet::new(6);
+        assert!(dsu.union(0, 1));
+        assert!(dsu.union(1, 2));
+        assert!(dsu.union(3, 4));
+        assert_eq!(dsu.component_count(), 3);
+        assert!(dsu.connected(0, 2));
+        assert!(!dsu.connected(2, 3));
+        assert_eq!(dsu.component_size(0), 3);
+        assert_eq!(dsu.groups().len(), 3);
+
+        // Weighted potential constraints: x1 - x0 = 5, x2 - x1 = 7 => x2 - x0 = 12
+        let mut wdsu = WeightedDsu::new(4);
+        assert_eq!(wdsu.relate(0, 1, 5), Ok(true));
+        assert_eq!(wdsu.relate(1, 2, 7), Ok(true));
+        assert_eq!(wdsu.diff(0, 2), Some(12));
+        assert_eq!(wdsu.relate(0, 2, 12), Ok(false));
+        assert_eq!(wdsu.relate(0, 2, 99), Err(())); // contradiction caught!
+
+        // Rollback DSU checkpoint restore
+        let mut rd = RollbackDsu::new(5);
+        rd.union(0, 1);
+        let snap = rd.snapshot();
+        rd.union(1, 2);
+        rd.union(2, 3);
+        assert_eq!(rd.component_count(), 2);
+        rd.rollback(snap);
+        assert_eq!(rd.component_count(), 4);
+        assert!(rd.find(0) == rd.find(1));
+        assert!(rd.find(1) != rd.find(2));
+    }
+}

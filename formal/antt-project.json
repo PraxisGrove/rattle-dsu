@@ -1,0 +1,6 @@
+{
+  "name": "rattle_dsu_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
