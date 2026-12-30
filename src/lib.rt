@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-dsu`: Pure-Rattle Disjoint-Set Union (`DSU`), Weighted Potential DSU & Rollback DSU.
+//! `rattle-dsu`: Production-Grade Pure-Rattle Disjoint-Set Union (`DSU`), Weighted Potential DSU,
+//! Bipartite Parity DSU, Kruskal MST & Offline Dynamic Connectivity (`RollbackDsu`).
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - `DisjointSet`: path-halving + union-by-size with $O(\alpha(N))$ amortized operations & component listing
-//! - `WeightedDsu`: potential-based union-find supporting exact difference constraints (`val[v] - val[u] = w`)
-//!   with contradiction detection
-//! - `RollbackDsu`: union-by-size with snapshot/rollback checkpoints for offline dynamic connectivity.
+//! - `DisjointSet`: path-halving + union-by-size with $O(\alpha(N))$ amortized queries & `reset()`
+//! - `WeightedDsu`: potential-based union-find solving difference constraints `val[v] - val[u] = w`
+//! - `BipartiteDsu`: online 2-coloring / odd-cycle detector tracking edge parity dynamically
+//! - `RollbackDsu`: snapshot/rollback union-find + `kruskal_mst` minimum spanning forest solver.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -41,6 +42,16 @@ impl DisjointSet {
 
     pub fn component_count(&self) -> usize {
         self.components
+    }
+
+    /// Resets all `n` elements back to singleton components in $O(n)$ without reallocating.
+    pub fn reset(&mut self) {
+        let n = self.parent.len();
+        for i in 0..n {
+            self.parent[i] = i;
+            self.size[i] = 1;
+        }
+        self.components = n;
     }
 
     pub fn find(&mut self, mut x: usize) -> usize {
@@ -121,7 +132,6 @@ impl WeightedDsu {
         if ra == rb {
             return if wb - wa == weight { Ok(false) } else { Err(()) };
         }
-        // We need weight(rb) - weight(ra) = wa + weight - wb
         let mut u = ra;
         let mut v = rb;
         let mut w = wa + weight - wb;
@@ -149,6 +159,70 @@ impl WeightedDsu {
     }
 }
 
+/// Online Bipartite / 2-Coloring Parity Union-Find detecting odd cycles in $O(\alpha(N))$ per edge.
+#[derive(Clone, Debug)]
+pub struct BipartiteDsu {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+    parity: Vec<u8>, // XOR parity from x to parent[x]
+    is_bipartite: bool,
+}
+
+impl BipartiteDsu {
+    pub fn new(n: usize) -> BipartiteDsu {
+        BipartiteDsu {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+            parity: vec![0; n],
+            is_bipartite: true,
+        }
+    }
+
+    pub fn is_bipartite(&self) -> bool {
+        self.is_bipartite
+    }
+
+    /// Returns `(root, parity_to_root)` with path compression.
+    pub fn find_parity(&mut self, x: usize) -> (usize, u8) {
+        if self.parent[x] == x {
+            return (x, 0);
+        }
+        let p = self.parent[x];
+        let (root, pp) = self.find_parity(p);
+        self.parent[x] = root;
+        self.parity[x] ^= pp;
+        (root, self.parity[x])
+    }
+
+    /// Adds an undirected edge `(u, v)` requiring opposite colors (`xor_rel = 1`) or same color (`xor_rel = 0`).
+    /// Returns `false` if this constraint creates an odd-cycle contradiction!
+    pub fn add_constraint(&mut self, u: usize, v: usize, xor_rel: u8) -> bool {
+        let rel = xor_rel & 1;
+        let (ru, pu) = self.find_parity(u);
+        let (rv, pv) = self.find_parity(v);
+        if ru == rv {
+            if (pu ^ pv) != rel {
+                self.is_bipartite = false;
+                return false;
+            }
+            return true;
+        }
+        let (mut a, mut b) = (ru, rv);
+        if self.size[a] < self.size[b] {
+            core::mem::swap(&mut a, &mut b);
+        }
+        self.parent[b] = a;
+        self.parity[b] = pu ^ pv ^ rel;
+        self.size[a] += self.size[b];
+        true
+    }
+
+    /// Adds a standard graph edge requiring `color(u) != color(v)`.
+    pub fn add_edge(&mut self, u: usize, v: usize) -> bool {
+        self.add_constraint(u, v, 1)
+    }
+}
+
 /// Snapshot-capable Rollback DSU (union-by-size without path compression).
 #[derive(Clone, Debug)]
 pub struct RollbackDsu {
@@ -173,6 +247,10 @@ impl RollbackDsu {
             x = self.parent[x];
         }
         x
+    }
+
+    pub fn connected(&self, a: usize, b: usize) -> bool {
+        self.find(a) == self.find(b)
     }
 
     pub fn snapshot(&self) -> usize {
@@ -209,6 +287,30 @@ impl RollbackDsu {
     }
 }
 
+/// Kruskal's Minimum Spanning Forest over `n` vertices and weighted undirected `edges` `(u, v, weight)`.
+/// Returns `(total_weight, chosen_original_edge_indices, is_fully_connected)`.
+pub fn kruskal_mst(n: usize, edges: &[(usize, usize, i64)]) -> (i64, Vec<usize>, bool) {
+    if n == 0 {
+        return (0, Vec::new(), true);
+    }
+    let mut order: Vec<usize> = (0..edges.len()).collect();
+    order.sort_by_key(|&idx| edges[idx].2);
+    let mut dsu = DisjointSet::new(n);
+    let mut total = 0i64;
+    let mut chosen = Vec::with_capacity(n.saturating_sub(1));
+    for idx in order {
+        let (u, v, w) = edges[idx];
+        if u < n && v < n && dsu.union(u, v) {
+            total = total.saturating_add(w);
+            chosen.push(idx);
+            if dsu.component_count() == 1 {
+                break;
+            }
+        }
+    }
+    (total, chosen, dsu.component_count() == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,24 +327,86 @@ mod tests {
         assert_eq!(dsu.component_size(0), 3);
         assert_eq!(dsu.groups().len(), 3);
 
-        // Weighted potential constraints: x1 - x0 = 5, x2 - x1 = 7 => x2 - x0 = 12
-        let mut wdsu = WeightedDsu::new(4);
+        dsu.reset();
+        assert_eq!(dsu.component_count(), 6);
+        assert!(!dsu.connected(0, 1));
+    }
+
+    #[test]
+    fn weighted_dsu_solves_potential_system_and_flags_contradiction() {
+        let mut wdsu = WeightedDsu::new(5);
         assert_eq!(wdsu.relate(0, 1, 5), Ok(true));
         assert_eq!(wdsu.relate(1, 2, 7), Ok(true));
-        assert_eq!(wdsu.diff(0, 2), Some(12));
+        assert_eq!(wdsu.relate(3, 2, 2), Ok(true)); // x2 - x3 = 2 => x3 - x0 = 10
+        assert_eq!(wdsu.diff(0, 3), Some(10));
+        assert_eq!(wdsu.diff(0, 4), None);
         assert_eq!(wdsu.relate(0, 2, 12), Ok(false));
-        assert_eq!(wdsu.relate(0, 2, 99), Err(())); // contradiction caught!
+        assert_eq!(wdsu.relate(0, 2, 99), Err(()));
+    }
 
-        // Rollback DSU checkpoint restore
+    #[test]
+    fn bipartite_dsu_accepts_even_cycles_and_detects_odd_cycle() {
+        let mut bp = BipartiteDsu::new(5);
+        // 4-cycle 0-1-2-3-0 is bipartite
+        assert!(bp.add_edge(0, 1));
+        assert!(bp.add_edge(1, 2));
+        assert!(bp.add_edge(2, 3));
+        assert!(bp.add_edge(3, 0));
+        assert!(bp.is_bipartite());
+
+        // Diagonal edge 0-2 creates triangle 0-1-2-0 -> odd cycle!
+        assert!(!bp.add_edge(0, 2));
+        assert!(!bp.is_bipartite());
+    }
+
+    #[test]
+    fn rollback_dsu_nested_snapshots_restore_exact_connectivity() {
         let mut rd = RollbackDsu::new(5);
+        let s0 = rd.snapshot();
         rd.union(0, 1);
-        let snap = rd.snapshot();
+        let s1 = rd.snapshot();
         rd.union(1, 2);
-        rd.union(2, 3);
+        rd.union(3, 4);
         assert_eq!(rd.component_count(), 2);
-        rd.rollback(snap);
+        assert!(rd.connected(0, 2));
+
+        rd.rollback(s1);
         assert_eq!(rd.component_count(), 4);
-        assert!(rd.find(0) == rd.find(1));
-        assert!(rd.find(1) != rd.find(2));
+        assert!(rd.connected(0, 1));
+        assert!(!rd.connected(1, 2));
+
+        rd.rollback(s0);
+        assert_eq!(rd.component_count(), 5);
+        assert!(!rd.connected(0, 1));
+    }
+
+    #[test]
+    fn kruskal_mst_computes_exact_minimum_spanning_tree_and_disconnected_forest() {
+        let edges = [
+            (0, 1, 10),
+            (0, 2, 6),
+            (0, 3, 5),
+            (1, 3, 15),
+            (2, 3, 4),
+        ];
+        // MST chooses (2,3,4), (0,3,5), (0,1,10) -> weight = 19
+        let (w, chosen, connected) = kruskal_mst(4, &edges);
+        assert_eq!(w, 19);
+        assert_eq!(chosen.len(), 3);
+        assert!(connected);
+
+        let (_, _, conn2) = kruskal_mst(5, &edges); // node 4 isolated
+        assert!(!conn2);
+    }
+
+    #[test]
+    fn empty_dsu_and_self_unions_are_safe() {
+        let empty = DisjointSet::new(0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.component_count(), 0);
+
+        let mut single = DisjointSet::new(1);
+        assert!(!single.union(0, 0));
+        assert_eq!(single.component_size(0), 1);
     }
 }
